@@ -2,37 +2,62 @@ import os
 from serpapi import GoogleSearch
 import json
 
-# 確保你有載入 .env
-# from dotenv import load_dotenv
-# load_dotenv()
+def filter_brand_safety(queries, allowed_brands_str):
+    """
+    清洗器：移除任何包含常見競品品牌的關鍵字。
+    """
+    # 🔴 在這裡定義你想封殺的競品 (黑名單)
+    known_competitors = [
+        "Eppendorf", "Gilson", "Thermo", "Mettler", "Sartorius", 
+        "Rainin", "Brand", "Hamilton"
+    ]
+    
+    safe_queries = []
+    # 轉成小寫方便比對
+    allowed_list = [b.strip().lower() for b in allowed_brands_str.split(",")]
+    
+    print("🧹 正在執行品牌安全清洗...")
+    
+    for item in queries:
+        # 處理資料格式差異 (有些是字串，有些是 dict)
+        q_text = item if isinstance(item, str) else item.get('query', '')
+        q_lower = q_text.lower()
+        
+        # 檢查是否包含黑名單中的競品
+        has_competitor = any(comp.lower() in q_lower for comp in known_competitors)
+        
+        # 邏輯：有競品就殺 (除非該競品也在你的白名單內，但這邏輯通常互斥)
+        if has_competitor:
+            # 再次確認它不是我們自己的品牌 (防止误判)
+            is_my_brand = any(my_brand in q_lower for my_brand in allowed_list)
+            if not is_my_brand:
+                print(f"   🚫 移除競品詞: {q_text}")
+                continue
+            
+        safe_queries.append(item)
+        
+    return safe_queries
 
 def fetch_serp_signals(queries_to_check):
     """
     使用 SerpApi 抓取真實的 PAA 和 Related Searches。
-    
-    Args:
-        queries_to_check (list): 一個包含 3-5 個核心查詢詞的字串列表。
-                                 建議包含：主關鍵字 + 1個新手詞 + 1個專家詞。
-    
-    Returns:
-        list: 一個包含所有「已驗證真實問題」的列表 (含來源標記)。
     """
-    
     api_key = os.getenv("SERPAPI_KEY")
-    if not api_key:
-        raise ValueError("缺少 SERPAPI_KEY，請檢查 .env 設定。")
+    if not api_key: 
+        print("⚠️ 警告: 未設定 SERPAPI_KEY，跳過真實驗證。")
+        return []
 
     harvested_queries = []
-    seen_queries = set() # 用來去重
+    seen_queries = set()
 
     print(f"🕵️ 正在執行 SERP 驗證，共 {len(queries_to_check)} 個種子查詢...")
 
     for query in queries_to_check:
         params = {
             "q": query,
-            "location": "Taiwan", # 或你的目標地區
-            "hl": "zh-TW",        # 語言
-            "gl": "tw",           # 國家
+            "location": "Taiwan",
+            "hl": "zh-TW",
+            "gl": "tw",
             "google_domain": "google.com.tw",
             "api_key": api_key
         }
@@ -41,80 +66,55 @@ def fetch_serp_signals(queries_to_check):
             search = GoogleSearch(params)
             results = search.get_dict()
 
-            # 1. 抓取 People Also Ask (PAA) - 這是 Block 5 FAQ 的金礦
+            # 1. PAA (People Also Ask)
             if "related_questions" in results:
                 for item in results["related_questions"]:
                     question = item.get("question")
                     if question and question not in seen_queries:
                         harvested_queries.append({
-                            "query": question,
-                            "type": "PAA",     # 標記來源
-                            "signal": "Green", # 綠燈：保證有人搜
-                            "source_seed": query
+                            "query": question, "type": "PAA", "signal": "Green", "source_seed": query
                         })
                         seen_queries.add(question)
 
-            # 2. 抓取 Related Searches (相關搜尋) - 這是 Block 1-4 的流量保證
+            # 2. Related Searches
             if "related_searches" in results:
                 for item in results["related_searches"]:
                     related_q = item.get("query")
                     if related_q and related_q not in seen_queries:
                         harvested_queries.append({
-                            "query": related_q,
-                            "type": "Related", # 標記來源
-                            "signal": "Green", # 綠燈
-                            "source_seed": query
+                            "query": related_q, "type": "Related", "signal": "Green", "source_seed": query
                         })
                         seen_queries.add(related_q)
 
         except Exception as e:
             print(f"❌ 查詢 '{query}' 失敗: {e}")
 
-    print(f"✅ 驗證完成！共捕獲 {len(harvested_queries)} 個真實信號查詢。")
     return harvested_queries
 
-def merge_and_tag(ai_queries, serp_queries):
+def merge_and_tag(ai_queries, serp_queries, allowed_brands_str):
     """
-    將 AI 生成的詞 (Stage 1) 與 SERP 抓到的真實詞 (Validator) 合併。
+    合併 AI 與 SERP 結果，並執行最終的品牌清洗。
     """
+    # 1. 清洗 SERP 抓回來的 (可能有競品)
+    clean_serp = filter_brand_safety(serp_queries, allowed_brands_str)
+    
+    # 2. 清洗 AI 產出的 (可能有競品)
+    clean_ai = filter_brand_safety(ai_queries, allowed_brands_str)
+    
     final_pool = []
+    final_pool.extend(clean_serp)
     
-    # 1. 先加入 SERP 驗證過的詞 (優先級最高，標記為綠燈)
-    final_pool.extend(serp_queries)
+    # 建立查找表以避免重複
+    serp_texts = {item['query'] for item in clean_serp}
     
-    # 2. 建立 SERP 詞的快速查找表 (用於比對)
-    serp_query_texts = {item['query'] for item in serp_queries}
-    
-    # 3. 加入 AI 的詞，並標記燈號
-    for q in ai_queries:
-        if q in serp_query_texts:
-            # 如果 AI 猜的詞剛好也是 SERP 有的，跳過 (因為已經在上面加過了)
-            continue
-        else:
-            # 這是 AI 獨有的詞 (可能是藍海，也可能是垃圾)
-            # 標記為黃燈，交給 Stage 2 的 LLM 去判斷是否要用來建立權威性
+    for q in clean_ai:
+        q_text = q if isinstance(q, str) else q['query']
+        if q_text not in serp_texts:
             final_pool.append({
-                "query": q,
+                "query": q_text,
                 "type": "AI_Generated",
-                "signal": "Yellow", # 黃燈：需人工/LLM 判斷
+                "signal": "Yellow", # 黃燈：需確認
                 "source_seed": "GPT-4"
             })
             
     return final_pool
-
-# --- 測試用 ---
-if __name__ == "__main__":
-    # 假設這是 Stage 1 產出的一小部分
-    stage_1_seeds = ["微量吸管", "微量吸管 構造", "微量吸管 校正"] 
-    
-    # 1. 執行採集
-    real_signals = fetch_serp_signals(stage_1_seeds)
-    
-    # 2. 假設這是 Stage 1 完整的 AI 列表
-    ai_generated_list = ["微量吸管原理", "微量吸管怎麼用", "微量吸管 構造", "Future of pipetting"]
-    
-    # 3. 合併
-    mixed_pool = merge_and_tag(ai_generated_list, real_signals)
-    
-    print("\n--- 送入 Stage 2 的最終池 (前 5 筆) ---")
-    print(json.dumps(mixed_pool[:5], indent=2, ensure_ascii=False))
